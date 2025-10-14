@@ -1,10 +1,49 @@
+// ARCHITECTURE PHILOSOPHY
+//
+// This codebase intentionally prioritizes simplicity and shipping speed over
+// "best practices" and premature abstractions. Here's why:
+//
+// 1. NO LAYERS UNTIL NEEDED
+//    - Handlers call the database directly
+//    - No repository pattern, no service layer, no interfaces
+//    - These add complexity without solving actual problems we have
+//    - Extract to functions (not services) only when you repeat yourself 3+ times
+//
+// 2. ONE FILE FOR AS LONG AS POSSIBLE
+//    - Everything visible at once makes reasoning easier
+//    - Split into multiple files only when this one becomes genuinely hard to navigate
+//    - "Proper structure" can wait until it's actually painful
+//
+// 3. GORM IS FINE
+//    - Yes, we could use plain SQL for "performance" or "control"
+//    - But GORM gives us schema-as-structs and instant CRUD
+//    - Optimize when we have actual performance problems, not theoretical ones
+//
+// 4. ADD COMPLEXITY INCREMENTALLY
+//    - Start simple, add features one at a time
+//    - Refactor when pain is real, not anticipated
+//    - Future requirements are guesses; ship what works now
+//
+// 5. FUNCTIONS > OBJECTS
+//    - When you need to extract logic, write functions with explicit parameters
+//    - Example: toggleTodo(db *gorm.DB, id int) not service.Toggle(id)
+//    - Dependencies should be visible, not hidden in struct fields
+//
+// This approach trades "enterprise readiness" for shipping speed. That's intentional.
+// The goal is to build and deploy real features, not to demonstrate architecture knowledge.
+// Complexity can always be added later when it's actually needed.
+//
+// References: Pieter Levels ($40M+ revenue, single PHP file), Jon Calhoun, DHH
+//
+// Last thing: If this codebase bothers you, ask whether the suggested changes would
+// help ship faster or just make the code "more correct." We optimize for the former.
+
 package main
 
 import (
 	"embed"
 	"html/template"
 	"log"
-	"log/slog"
 	"net/http"
 	"strconv"
 	"time"
@@ -15,94 +54,17 @@ import (
 )
 
 type App struct {
-	todoService TodoCrud
-	m           *melody.Melody
-	indexTmpl   *template.Template
-	renameTmpl  *template.Template
-	assets      embed.FS
-	db          *gorm.DB
+	m          *melody.Melody
+	indexTmpl  *template.Template
+	renameTmpl *template.Template
+	assets     embed.FS
+	db         *gorm.DB
 }
 
 type ToDo struct {
 	gorm.Model
-	ID    int
 	Title string
 	Done  bool
-}
-
-type TodoCrud interface {
-	All() []ToDo
-	Find(id int) (ToDo, error)
-	Add(todo ToDo)
-	Toggle(id int)
-	Delete(id int)
-	Rename(id int, title string)
-	Clear()
-	ClearCompleted()
-	OpenTodos() []ToDo
-	CompletedTodos() []ToDo
-}
-
-type TodoServiceDB struct {
-	TodoCrud
-	db *gorm.DB
-}
-
-func (t *TodoServiceDB) All() []ToDo {
-	var todos []ToDo
-	t.db.Order("id desc").Find(&todos)
-	return todos
-}
-
-func (t *TodoServiceDB) Find(id int) (ToDo, error) {
-	var todo ToDo
-	result := t.db.First(&todo, id)
-	if result.Error != nil {
-		return ToDo{}, result.Error
-	}
-	return todo, nil
-}
-
-func (t *TodoServiceDB) Add(todo ToDo) {
-	t.db.Create(&todo)
-}
-
-func (t *TodoServiceDB) Toggle(id int) {
-	var todo ToDo
-	t.db.First(&todo, id)
-	todo.Done = !todo.Done
-	t.db.Save(&todo)
-}
-
-func (t *TodoServiceDB) Delete(id int) {
-	t.db.Delete(&ToDo{}, id)
-}
-
-func (t *TodoServiceDB) Rename(id int, title string) {
-	var todo ToDo
-	t.db.First(&todo, id)
-	todo.Title = title
-	t.db.Save(&todo)
-}
-
-func (t *TodoServiceDB) Clear() {
-	t.db.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&ToDo{})
-}
-
-func (t *TodoServiceDB) ClearCompleted() {
-	t.db.Where("done = ?", true).Delete(&ToDo{})
-}
-
-func (t *TodoServiceDB) OpenTodos() []ToDo {
-	var todos []ToDo
-	t.db.Where("done = ?", false).Find(&todos)
-	return todos
-}
-
-func (t *TodoServiceDB) CompletedTodos() []ToDo {
-	var todos []ToDo
-	t.db.Where("done = ?", true).Find(&todos)
-	return todos
 }
 
 var (
@@ -119,24 +81,20 @@ func main() {
 
 	db, err := gorm.Open(sqlite.Open("database.db"), &gorm.Config{})
 	if err != nil {
-		panic("failed to connect database")
+		log.Fatal("failed to connect database:", err)
 	}
 
-	// Set SQLite to WAL mode
 	db.Exec("PRAGMA journal_mode = WAL;")
-
-	err = db.AutoMigrate(&ToDo{})
-	if err != nil {
-		panic("failed to migrate database")
+	if err := db.AutoMigrate(&ToDo{}); err != nil {
+		log.Fatal("failed to migrate:", err)
 	}
 
 	app := &App{
-		todoService: &TodoServiceDB{db: db},
-		m:           melody.New(),
-		indexTmpl:   indexTmpl,
-		renameTmpl:  renameTmpl,
-		assets:      assets,
-		db:          db,
+		m:          melody.New(),
+		indexTmpl:  indexTmpl,
+		renameTmpl: renameTmpl,
+		assets:     assets,
+		db:         db,
 	}
 
 	http.HandleFunc("/", app.IndexHandler)
@@ -148,183 +106,157 @@ func main() {
 	http.HandleFunc("POST /clear", app.ClearHandler)
 	http.HandleFunc("POST /clearcompleted", app.ClearCompletedHandler)
 	http.HandleFunc("/ws", app.WebSocketHandler)
-	http.Handle("/assets/", app.AssetFileHandler())
+	http.Handle("/assets/", http.FileServer(http.FS(assets)))
+
 	log.Println("Server running at http://localhost:8080")
-	err = http.ListenAndServe("localhost:8080", nil)
-	if err != nil {
-		log.Fatal(err)
+	if err := http.ListenAndServe("localhost:8080", nil); err != nil {
+		log.Fatal("server failed:", err)
 	}
 }
 
-func (a *App) AssetFileHandler() http.Handler {
-	return http.FileServer(http.FS(a.assets))
-}
-
 func (a *App) IndexHandler(w http.ResponseWriter, _ *http.Request) {
-	completedTodos := a.todoService.CompletedTodos()
-	completedTodosCount := len(completedTodos)
+	var todos []ToDo
+	a.db.Order("id desc").Find(&todos)
+
+	var completedCount int64
+	a.db.Model(&ToDo{}).Where("done = ?", true).Count(&completedCount)
 
 	data := struct {
 		Timestamp           int64
 		TodoList            []ToDo
-		CompletedTodosCount int
+		CompletedTodosCount int64
 	}{
 		Timestamp:           time.Now().Unix(),
-		TodoList:            a.todoService.All(),
-		CompletedTodosCount: completedTodosCount,
+		TodoList:            todos,
+		CompletedTodosCount: completedCount,
 	}
 
-	// Execute the template with the data
-	err := a.indexTmpl.Execute(w, data)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+	if err := a.indexTmpl.Execute(w, data); err != nil {
+		log.Println("template error:", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 	}
 }
 
 func (a *App) AddHandler(w http.ResponseWriter, r *http.Request) {
-	err := r.ParseForm()
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	title := r.FormValue("title")
+	if title == "" {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
-	title := r.FormValue("title")
-	a.todoService.Add(ToDo{Title: title})
-	err = a.m.Broadcast([]byte("update"))
-	if err != nil {
-		slog.Info("couldn't broadcast update")
-	}
+	a.db.Create(&ToDo{Title: title})
+	_ = a.m.Broadcast([]byte("update"))
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 func (a *App) ToggleHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("toggle")
-	err := r.ParseForm()
+	id, err := strconv.Atoi(r.FormValue("id"))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, "Invalid ID", http.StatusBadRequest)
 		return
 	}
 
-	sid := r.FormValue("id")
-	id, err := strconv.Atoi(sid)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	var todo ToDo
+	if err := a.db.First(&todo, id).Error; err != nil {
+		http.Error(w, "Not Found", http.StatusNotFound)
 		return
 	}
-	a.todoService.Toggle(id)
-	err = a.m.Broadcast([]byte("update"))
-	if err != nil {
-		slog.Info("couldn't broadcast update")
-	}
+	todo.Done = !todo.Done
+	a.db.Save(&todo)
+
+	_ = a.m.Broadcast([]byte("update"))
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 func (a *App) DeleteHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("delete")
-	err := r.ParseForm()
+	id, err := strconv.Atoi(r.FormValue("id"))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, "Invalid ID", http.StatusBadRequest)
 		return
 	}
-	sid := r.FormValue("id")
-	id, err := strconv.Atoi(sid)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	a.todoService.Delete(id)
-	err = a.m.Broadcast([]byte("update"))
-	if err != nil {
-		slog.Info("couldn't broadcast update")
-	}
+	a.db.Delete(&ToDo{}, id)
+	_ = a.m.Broadcast([]byte("update"))
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 func (a *App) ShowRenameHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("show rename")
-
-	id := r.URL.Query().Get("id")
-	if id == "" {
-		http.Error(w, "id is required", http.StatusBadRequest)
-		return
-	}
-
-	iid, err := strconv.Atoi(id)
+	id, err := strconv.Atoi(r.FormValue("id"))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		http.Error(w, "Invalid ID", http.StatusBadRequest)
 		return
 	}
 
-	// Get Todo by id
-	todo, err := a.todoService.Find(iid)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+	var todo ToDo
+	if err = a.db.First(&todo, id).Error; err != nil {
+		http.Error(w, "Not Found", http.StatusNotFound)
 		return
 	}
 
-	// Anonymously embed the id in the template data
 	data := struct {
 		Timestamp int64
 		ID        string
 		Todo      ToDo
 	}{
 		Timestamp: time.Now().Unix(),
-		ID:        id,
+		ID:        strconv.Itoa(id),
 		Todo:      todo,
 	}
 
-	err = a.renameTmpl.Execute(w, data)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+	if err := a.renameTmpl.Execute(w, data); err != nil {
+		log.Println("template error:", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 	}
 }
 
 func (a *App) RenameHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("rename")
-	err := r.ParseForm()
+	id, err := strconv.Atoi(r.FormValue("id"))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	sid := r.FormValue("id")
-	id, err := strconv.Atoi(sid)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		http.Error(w, "Invalid ID", http.StatusBadRequest)
 		return
 	}
 	title := r.FormValue("title")
-	a.todoService.Rename(id, title)
-	err = a.m.Broadcast([]byte("update"))
-	if err != nil {
-		slog.Info("couldn't broadcast update")
+	if title == "" {
+		http.Error(w, "Title required", http.StatusBadRequest)
+		return
 	}
+
+	var todo ToDo
+	if err := a.db.First(&todo, id).Error; err != nil {
+		http.Error(w, "Not Found", http.StatusNotFound)
+		return
+	}
+	todo.Title = title
+	a.db.Save(&todo)
+
+	_ = a.m.Broadcast([]byte("update"))
 }
 
 func (a *App) ClearHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("clear")
-	a.todoService.Clear()
-	err := a.m.Broadcast([]byte("update"))
-	if err != nil {
-		slog.Info("couldn't broadcast update")
-	}
+	a.db.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&ToDo{})
+	_ = a.m.Broadcast([]byte("update"))
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 func (a *App) ClearCompletedHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("clear completed")
-	a.todoService.ClearCompleted()
-	err := a.m.Broadcast([]byte("update"))
-	if err != nil {
-		slog.Info("couldn't broadcast update")
-	}
+	a.db.Where("done = ?", true).Delete(&ToDo{})
+	_ = a.m.Broadcast([]byte("update"))
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 func (a *App) WebSocketHandler(w http.ResponseWriter, r *http.Request) {
 	if err := a.m.HandleRequest(w, r); err != nil {
-		log.Println("WebSocketHandler error:", err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+		log.Println("websocket error:", err)
 	}
 }
+
+// Helper functions - extract when handlers get complex or you repeat yourself
+// Example for when you add AI later:
+// func toggleTodoWithAI(db *gorm.DB, aiClient *openai.Client, id int) {
+//     var todo ToDo
+//     db.First(&todo, id)
+//     todo.Done = !todo.Done
+//     db.Save(&todo)
+//
+//     if todo.Done {
+//         go generateSuggestedTodos(db, aiClient, todo.Title)
+//     }
+// }

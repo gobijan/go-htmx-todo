@@ -1,126 +1,141 @@
 package main
 
 import (
-	"errors"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"strings"
 	"testing"
+
+	"github.com/olahol/melody"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
 )
 
-type TodoServiceMemory struct {
-	todos  map[int]ToDo
-	nextID int
-	TodoCrud
-}
+func setupTestApp(t *testing.T) *App {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to connect to test database: %v", err)
+	}
 
-func NewTodoServiceMemory() *TodoServiceMemory {
-	return &TodoServiceMemory{
-		todos:  make(map[int]ToDo),
-		nextID: 1,
+	err = db.AutoMigrate(&ToDo{})
+	if err != nil {
+		t.Fatalf("failed to migrate: %v", err)
+	}
+
+	return &App{
+		m:  melody.New(),
+		db: db,
 	}
 }
 
-func (t *TodoServiceMemory) All() []ToDo {
+func TestAddTodo(t *testing.T) {
+	app := setupTestApp(t)
+
+	form := url.Values{}
+	form.Add("title", "Buy groceries")
+
+	req := httptest.NewRequest("POST", "/add", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+
+	app.AddHandler(w, req)
+
+	// Check database
 	var todos []ToDo
-	for _, todo := range t.todos {
-		todos = append(todos, todo)
+	app.db.Find(&todos)
+
+	if len(todos) != 1 {
+		t.Errorf("Expected 1 todo, got %d", len(todos))
 	}
-	return todos
-}
 
-func (t *TodoServiceMemory) Find(id int) (ToDo, error) {
-	todo, exists := t.todos[id]
-	if !exists {
-		return ToDo{}, errors.New("todo not found")
+	if todos[0].Title != "Buy groceries" {
+		t.Errorf("Expected 'Buy groceries', got '%s'", todos[0].Title)
 	}
-	return todo, nil
-}
 
-func (t *TodoServiceMemory) Add(todo ToDo) {
-	todo.ID = t.nextID
-	t.nextID++
-	t.todos[todo.ID] = todo
-}
-
-func (t *TodoServiceMemory) Toggle(id int) {
-	todo, exists := t.todos[id]
-	if exists {
-		todo.Done = !todo.Done
-		t.todos[id] = todo
+	if todos[0].Done {
+		t.Errorf("Expected todo to not be done")
 	}
 }
 
-func (t *TodoServiceMemory) Delete(id int) {
-	delete(t.todos, id)
-}
+func TestToggleTodo(t *testing.T) {
+	app := setupTestApp(t)
 
-func (t *TodoServiceMemory) Rename(id int, title string) {
-	todo, exists := t.todos[id]
-	if exists {
-		todo.Title = title
-		t.todos[id] = todo
+	// Create a todo first
+	app.db.Create(&ToDo{Title: "Test todo", Done: false})
+
+	// Toggle it
+	form := url.Values{}
+	form.Add("id", "1")
+
+	req := httptest.NewRequest("PATCH", "/toggle", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+
+	app.ToggleHandler(w, req)
+
+	// Check database
+	var todo ToDo
+	app.db.First(&todo, 1)
+
+	if !todo.Done {
+		t.Errorf("Expected todo to be done")
 	}
 }
 
-func (t *TodoServiceMemory) Clear() {
-	t.todos = make(map[int]ToDo)
-	t.nextID = 1
-}
+func TestDeleteTodo(t *testing.T) {
+	app := setupTestApp(t)
 
-func (t *TodoServiceMemory) ClearCompleted() {
-	for id, todo := range t.todos {
-		if todo.Done {
-			delete(t.todos, id)
-		}
-	}
-}
+	// Create a todo
+	todo := ToDo{Title: "Test todo"}
+	app.db.Create(&todo)
 
-func (t *TodoServiceMemory) OpenTodos() []ToDo {
+	// Delete it - use query parameter since DELETE requests don't parse form body
+	req := httptest.NewRequest("DELETE", "/delete?id="+strconv.Itoa(int(todo.ID)), nil)
+	w := httptest.NewRecorder()
+
+	app.DeleteHandler(w, req)
+
+	// Check database - soft delete means it won't appear in normal queries
 	var todos []ToDo
-	for _, todo := range t.todos {
-		if !todo.Done {
-			todos = append(todos, todo)
-		}
+	app.db.Find(&todos)
+
+	if len(todos) != 0 {
+		t.Errorf("Expected 0 todos, got %d", len(todos))
 	}
-	return todos
+
+	// Verify it's still in database but soft-deleted
+	var countIncludingDeleted int64
+	app.db.Unscoped().Model(&ToDo{}).Count(&countIncludingDeleted)
+
+	if countIncludingDeleted != 1 {
+		t.Errorf("Expected 1 soft-deleted todo in database, got %d", countIncludingDeleted)
+	}
 }
 
-func (t *TodoServiceMemory) CompletedTodos() []ToDo {
+func TestClearCompleted(t *testing.T) {
+	app := setupTestApp(t)
+
+	// Create some todos
+	app.db.Create(&ToDo{Title: "Done todo", Done: true})
+	app.db.Create(&ToDo{Title: "Not done todo", Done: false})
+	app.db.Create(&ToDo{Title: "Another done", Done: true})
+
+	// Clear completed
+	req := httptest.NewRequest("POST", "/clearcompleted", nil)
+	w := httptest.NewRecorder()
+
+	app.ClearCompletedHandler(w, req)
+
+	// Check database - should only have 1 left
 	var todos []ToDo
-	for _, todo := range t.todos {
-		if todo.Done {
-			todos = append(todos, todo)
-		}
+	app.db.Find(&todos)
+
+	if len(todos) != 1 {
+		t.Errorf("Expected 1 todo remaining, got %d", len(todos))
 	}
-	return todos
-}
 
-func TestTodoService(t *testing.T) {
-	// Create a new instance of TodoService
-	service := NewTodoServiceMemory()
-
-	// Test adding a new todo
-	t.Run("AddTodo", func(t *testing.T) {
-		// Add a new todo
-		service.Add(ToDo{
-			Title: "Buy groceries",
-			Done:  false,
-		})
-
-		// Verify that the todo was added
-		if len(service.All()) != 1 {
-			t.Errorf("Expected TodoList length to be 1, got %d", len(service.All()))
-		}
-
-		// Verify the added todo's properties
-		if service.All()[0].ID != 1 {
-			t.Errorf("Expected todo ID to be 1, got %d", service.All()[0].ID)
-		}
-		if service.All()[0].Title != "Buy groceries" {
-			t.Errorf("Expected todo Text to be 'Buy groceries', got '%s'", service.All()[0].Title)
-		}
-		if service.All()[0].Done != false {
-			t.Errorf("Expected todo Done to be false, got %t", service.All()[0].Done)
-		}
-	})
-
-	// Add more test cases for other methods of TodoService...
+	if todos[0].Title != "Not done todo" {
+		t.Errorf("Wrong todo remained: %s", todos[0].Title)
+	}
 }
