@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+  <title>Go ToDo App</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script src="https://unpkg.com/htmx.org@2.0.7"></script>
+  <script src="https://unpkg.com/idiomorph@0.7.4/dist/idiomorph-ext.min.js"></script>
+  <script src="https://unpkg.com/htmx-ext-ws@2.0.3/ws.js"></script>
+  <script src="https://unpkg.com/hyperscript.org@0.9.14"></script>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@2/css/pico.min.css">
+  <link rel="stylesheet" href="/assets/css/main.css?{{.Timestamp}}">
+</head>
+
+<body hx-ext="morph,ws" id="body" ws-connect="/ws">
+  <div id="app" class="container" style="padding: 1rem 0;">
+    {{ block "main" . }}{{ end }}
+  </div>
+
+  <script>
+    document.addEventListener('htmx:wsAfterMessage', function (event) {
+      console.log("WebSocket message received:", event.detail);
+      // Directly fetching the updated list from the server
+      htmx.ajax("GET", "/", {
+        target: "#main",
+        select: "#main",
+        swap: "morph"
+      });
+    });
+  </script>
+</body>
+
+</html>

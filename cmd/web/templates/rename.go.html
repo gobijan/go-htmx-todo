@@ -1,0 +1,7 @@
+<form hx-patch="/rename" class="">
+    <input type="hidden" id="id" name="id" value="{{.ID}}">
+    <div class="">
+        <input type="text" id="title" name="title" value="{{.Todo.Title}}" required autofocus class="">
+        <button type="submit">Update</button>
+    </div>
+</form>

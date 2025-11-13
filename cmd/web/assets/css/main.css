@@ -1,0 +1,10 @@
+.done {
+  text-decoration: line-through;
+  color: #8999F9;
+  transition: all 0.5s;
+}
+
+.not-done {
+  text-decoration: none;
+  transition: all 0.5s;
+}
